@@ -1,0 +1,26 @@
+services:
+  threshold-cutter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: threshold-cutting-order:1.0.0
+    container_name: threshold-cutting
+    ports:
+      - "${HOST_PORT:-8000}:8000"
+    environment:
+      # SQLite database inside the persistent named volume.
+      DB_PATH: /app/data/cutting.db
+      TZ: Asia/Shanghai
+    volumes:
+      - cutting-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 8s
+      retries: 6
+
+volumes:
+  cutting-data:
+    name: threshold-cutting-data
