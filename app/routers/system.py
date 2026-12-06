@@ -96,6 +96,11 @@ LANDING_HTML = """<!doctype html>
           同一单重复回报只保留首条记录（返回 <code>replayed=true</code>），并留存实裁记录与剩余石料几何。</li>
       <li><b>出下一单</b> <code>POST /api/orders/{id}/derive-next</code>：按最新测量 + 实裁中件（旧料）求解；
           默认优先修切旧料，旧料不可行或选 <code>narrowest</code> 时换同规格新毛料，返回是否换料与两版对比。</li>
+      <li><b>安装核验</b> <code>POST /api/orders/{id}/installation/verify</code>：选有实裁记录的裁单，填左右地砖边
+          沿门深每毫米最多横移多少（mm/mm）；按实裁边线、最新测点与裁单缝宽核验，测点之间只认横移上限，
+          左右分别列实测超限点与可能超限的深度区间，并给出需补测的门深段；缺端读数/测点矛盾/无有效中件时说明原因。</li>
+      <li><b>签发安装凭证</b> <code>POST /api/orders/{id}/installation/certificate</code>：仅两侧全深都保证合格才签发，
+          凭证带核验时的测量版号与横移上限；测量换版自动标记待重核，<code>GET</code> 可查签发依据与重核提示。</li>
       <li>数据落 SQLite（<code>DB_PATH</code>，默认 <code>data/cutting.db</code>），容器卷持久化，重启后仍可凭原单回报。</li>
     </ol>
   </div>
@@ -144,12 +149,20 @@ def health(conn: sqlite3.Connection = Depends(get_db)) -> dict:
         return {"status": "error", "db_ok": False, "error": str(exc), "db_path": DB_PATH}
     order_count = conn.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"]
     report_count = conn.execute("SELECT COUNT(*) AS c FROM actual_reports").fetchone()["c"]
+    certificate_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM installation_certificates"
+    ).fetchone()["c"]
+    recheck_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM installation_certificates WHERE status = 'needs_recheck'"
+    ).fetchone()["c"]
     return {
         "status": "ok",
         "db_ok": db_ok,
         "db_path": DB_PATH,
         "order_count": order_count,
         "actual_report_count": report_count,
+        "certificate_count": certificate_count,
+        "certificate_needs_recheck_count": recheck_count,
         "docs": "/docs",
     }
 

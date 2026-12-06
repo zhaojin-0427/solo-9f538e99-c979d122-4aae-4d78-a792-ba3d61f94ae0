@@ -124,9 +124,45 @@ bash scripts/run_selftest.sh                     # 一键：测试+实时服务+
 docker compose up --build -d && curl -s localhost:8000/health
 ```
 
+### 3.7 安装核验与安装凭证（本轮新增）
+
+**需求落地对照**
+
+| 原始要求 | 落地情况 |
+|---|---|
+| 选有实裁记录的裁单 | 核验/签发接口先查 `actual_reports`；无实裁记录返回 blocker `no_actual_report`，签发 409 |
+| 填左右地砖边沿门深每毫米最多横移多少 | `InstallationVerifyIn.left/right_limit_mm_per_mm`（mm/mm，>0 校验，另收 `left_limit` 等别名） |
+| 按原摆放基准，用实裁边线、最新测点和裁单缝宽核验 | 统一固定基准坐标系；取 `actual_lines.old_piece` 实裁直线 + 最新测量版本测点 + 订单 `gap_min/gap_max` |
+| 测点之间只认横移上限，凡符合全部实测和该上限的边线都算在内 | 每侧对测点取锥包络 `edge_hi=min(a_i+k|y-y_i|)`、`edge_lo=max(a_i-k|y-y_i|)`，测点处钳实测值；据此包住全部相容边线对应的留缝区间 |
+| 左右分别列实测超限点和可能超限的深度区间 | 每侧 `measured_violations`（硬证据）+ `risk_intervals`（区间、峰值缝、峰值深度、中文说明，边界二分细化） |
+| 门深任一端缺读数、测点互相矛盾、实裁未留有效中件时说明原因并暂缓 | `find_blockers` 输出 `missing_reading_at_y0/ydepth`、`measurements_contradict_shift_cap`、`invalid_station`、`no_valid_center_piece` 等，附深度段；签发 409 |
+| 只有两侧全深都能保证合格才签发安装凭证 | `installable = 无 blocker 且两侧 passes_full_depth`；`installation_certificates` 表每单唯一 |
+| 补测照常入账 | 独立改测与重报附带补测都走 `add_measurement_version`；并修正了旧实现“重放回报丢弃补测”的行为 |
+| 签发须带核验时的测量版号和横移上限 | 凭证存 `measurement_version / left_limit / right_limit` + 完整核验 JSON 快照 |
+| 测量换版就提示重核 | 任何新版本在仓储层把凭证置 `needs_recheck`（含原因、时间、事件）；GET 返回 `recheck_hint`，核验响应给 `measurement_changed_hint` |
+| 查凭证能看到签发时的依据，之后改测标待重核 | `GET .../installation/certificate` 返回凭证+快照；改测后状态转 `needs_recheck`，重签沿用同一凭证号刷新依据 |
+| 凭证存原 SQLite 卷 | 新表建在同一 `DB_PATH` 库（容器 `/app/data/cutting.db` 命名卷），重启测试验证可读 |
+| Docker Compose 启动，在 /docs 走一遍 | 3 个新路径已注册 OpenAPI（`/docs` HTTP 200）；Compose/Dockerfile 无需改动，沿用原卷与启动命令 |
+| 试测中段有风险和补测后签发的情形 | `tests/test_installation.py` 15 个测试 + `scripts/installation_demo.py` 29 项端到端断言 |
+
+**算法要点（`app/installation.py`）**
+
+1. 矛盾判定只在相邻测点间做（相邻相容 ⇒ 任意两点由三角不等式相容）：`|Δx| > k·|Δy|` 即不存在任何满足上限的边线，整段互斥直接暂缓；同 y 不同值也会被抓住。
+2. 锥包络在测点处钳制为实测值——边线在测点位置是确定的，不能被远处锚点的宽松锥放宽（开发中实测发现并修正：否则末端合格测点会被误报风险）。
+3. 区间提取用 0.1mm 网格按**单元中点**初判（连续分段线性条件不会在一个 0.1mm 单元内出现两次翻转），再对翻转边界二分至 1e-6；与独立 0.01mm 密扫描真值核对，边界误差 < 0.01mm，峰值位置与解析锥交点 y=32.5mm 吻合。
+4. 开发中修复两个真实缺陷：① 二分函数参数顺序假设被调用方违反，导致边界退化成网格点；② 重放实裁回报静默丢弃附带补测，与“补测照常入账”冲突，已改为生成新版本并联动凭证待重核。
+
+**实测记录（本轮，沙箱真实执行）**
+
+- `pytest -q`：**46 passed**（原 31 个全保留，仅按新补测规则调整 1 处旧断言；新增 15 个安装核验测试，覆盖纯算法、4 类 blocker、中段风险、补测签发、幂等、换版待重核、重签、重启持久化、别名与 422）。
+- 真实 uvicorn + `scripts/installation_demo.py`：29 项断言全过。关键数值：稀疏测点（y=0/90/180）+ k=0.08 时，左/右侧各报 4 个风险区间，首个 `gap_too_big_risk` 为门深 29.348~38.079mm、峰值缝 8.322mm（峰值深度 32.5mm），补测建议合并为 `[29.384,70.461]`、`[119.334,160.435]` 两段；补测为 45mm 间距且 k=0.03 后两侧全深通过，签发 `IC-20261206-0001`（依据 v2、上限 0.03）；复尺出 v3 后凭证自动 `needs_recheck`，重签后同号恢复 `issued`、依据刷新为 v3。
+- 暂缓路径 HTTP 实测：无实裁记录/缺 y=0 端读数 → verify 200 且列 blocker，certificate POST → **409**，detail 含中文原因与补测段；不存在裁单 → 404；非法上限（0、负数）→ 422。
+- 持久化：直接查 SQLite 文件确认 `installation_certificates` 行、快照与 `certificate_*` 事件；TestClient 模拟重启后 GET 凭证 200 且快照完整。
+- `/health` 增加 `certificate_count / certificate_needs_recheck_count`；`/docs` 与 `/openapi.json` 含 3 个新路径。
+
 ## 四、Docker Compose 交付状态（诚实说明）
 
-本沙箱**没有 Docker**：`command -v docker` 为空、无 `/var/run/docker.sock`、无 dockerd、当前用户非 root 且无 `sudo`，因此无法在此环境实际执行 `docker compose build/up`。已完成的核对是：Compose YAML 语法/结构校验、Dockerfile 语法与指令审查、依赖版本在同版本 Python 上实装成功、应用以 Dockerfile CMD 等价的 uvicorn 命令在真实进程跑通全部流程并验证 `/docs`。在任何装有 Docker Engine + Compose v2 的机器上，按 README 第 1 节执行即可；若构建期拉取 PyPI 受限，可在 `Dockerfile` 的 `pip install` 前配置内网镜像源。
+本沙箱**没有 Docker**：`command -v docker` 为空、无 `/var/run/docker.sock`、无 dockerd、当前用户非 root 且无 `sudo`，因此无法在此环境实际执行 `docker compose build/up`。已完成的核对是：Compose YAML 语法/结构校验、Dockerfile 语法与指令审查、依赖版本在同版本 Python 上实装成功、应用以 Dockerfile CMD 等价的 uvicorn 命令在真实进程跑通全部流程（含本轮安装核验）并验证 `/docs`。本轮新增代码只用标准库与既有 fastapi/pydantic，`requirements.txt` 与 Dockerfile 无需改动，新表由 `init_db` 的 `CREATE TABLE IF NOT EXISTS` 在容器启动时自动建出。在任何装有 Docker Engine + Compose v2 的机器上，按 README 第 1 节执行即可；若构建期拉取 PyPI 受限，可在 `Dockerfile` 的 `pip install` 前配置内网镜像源。
 
 ## 五、待补项 / 已知限制
 
@@ -137,4 +173,5 @@ docker compose up --build -d && curl -s localhost:8000/health
 5. **库存并发与采购**：换料时从 `material_lots` 分配同规格 available 料，无匹配则自动登记一块（演示/小车间足够）；高并发派生同一料号的分配未做行级锁/唯一占用约束，当前 SQLite 写串行 + 30s busy timeout 下风险低。
 6. **演示界面**：按任务要求以 `/docs` Swagger 为演示面，另加了中文首页；没有做独立前端仪表盘、裁单 PDF/打印标签或裁床 CAM 导出（DXF/坐标单），如需车间打印可加一个 `/api/orders/{id}/cut-sheet.pdf` 或 DXF 导出。
 7. **时间/时区**：单号与时间戳用 UTC（`CD-YYYYMMDD-{id}`）；Compose 设置了 `TZ=Asia/Shanghai` 但 `python:3.11-slim` 不带 tzdata，时区显示仍可能为 UTC（仅展示层问题）。
-8. **测试层次**：31 个 pytest + 真实 uvicorn 端到端脚本已覆盖功能与持久化；未做压力/并发测试、CI 工作流与代码覆盖率门禁；`crosscheck_simplex.py` 依赖 scipy，仅作开发期验证，不在 pytest 内。
+8. **测试层次**：46 个 pytest + 两个真实 uvicorn 端到端脚本（裁单流程 35 项断言、安装核验 29 项断言）已覆盖功能与持久化；未做压力/并发测试、CI 工作流与代码覆盖率门禁；`crosscheck_simplex.py` 依赖 scipy，仅作开发期验证，不在 pytest 内。
+9. **安装核验的保守性**：横移上限由人工按现场经验填写，系统只机械执行“符合全部实测与上限的边线都算在内”，上限偏松会导致风险区间偏长（这是设计上的保守：宁可多补测）；区间峰值按包络最坏情形给出，不代表真实边线一定走到该位置。包络法覆盖 1 维门深方向，若后续地砖边在 x 向还有曲面/阶台造型，需要扩展模型。

@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from . import services
 from .db import init_db
-from .routers import materials, orders, system
+from .routers import installation, materials, orders, system
 
 
 @asynccontextmanager
@@ -31,7 +31,10 @@ app = FastAPI(
         "- 车间凭单报实裁边线，可附带现场改测；同单重报只记一次（幂等）；\n"
         "- 原单回报后按最新测量与实裁剩余石料派生下一单：优先修切旧料，"
         "也可换同规格新毛料做更窄的缝；\n"
-        "- 留存实裁记录与余料几何。\n\n"
+        "- 留存实裁记录与余料几何；\n"
+        "- 安装核验：选有实裁记录的裁单，给出左右地砖边沿门深每毫米横移上限，"
+        "按实裁边线、最新测点与裁单缝宽核验，左右分别列实测超限点与可能超限的深度区间；"
+        "仅两侧全深都合格才签发安装凭证，测量换版自动标记待重核。\n\n"
         "交互演示见 Swagger：**/docs**。"
     ),
     docs_url="/docs",
@@ -41,6 +44,7 @@ app = FastAPI(
 
 app.include_router(system.router)
 app.include_router(orders.router)
+app.include_router(installation.router)
 app.include_router(materials.router)
 
 

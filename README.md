@@ -6,9 +6,10 @@
 - 石料按固定基准摆放（统一坐标系），**左右各用一条直裁线**；
 - 求解器保证每个测点两侧留缝都在允许范围内，并按“最窄缝”优化，给出**两刀端点、逐测点留缝、是否换料**；
 - 无可行裁法时给出**量化原因**（哪一侧、最优能做到多少、超出多少）；
-- 车间凭单报**实裁边线**，可附带**现场改测**；同一单重复回报**只记一次**（幂等），实裁记录与剩余石料几何入库；
+- 车间凭单报**实裁边线**，可附带**现场改测**；同一单重复回报**只记一次**（幂等），实裁记录与剩余石料几何入库；重报携带的补测照常入账为新测量版本；
 - 原单回报后，按**最新测量**和**实裁剩下的石料（原单实裁中件）出下一单**：默认优先**修切旧料**，旧料不可行或选择 `narrowest` 策略时**换一块同规格毛料**以做出更窄的缝；
-- SQLite 持久化订单与测量版本，**重启进程后仍能读取原单并补报**；
+- **安装核验与安装凭证**：选有实裁记录的裁单，填写左右地砖边**沿门深每毫米最多横移多少**；按原摆放基准，用实裁边线、最新测点与裁单缝宽核验。测点之间只认横移上限（锥包络），凡是符合全部实测与该上限的边线都算在内；左右分别列**实测超限点**和**可能超限的深度区间**。门深任一端缺读数、测点互相矛盾或实裁未留下有效中件时说明原因、暂缓安装；只有两侧全深都保证合格才签发凭证，凭证带核验时的**测量版号与横移上限**；测量换版自动把凭证标成**待重核**；
+- SQLite 持久化订单、测量版本与安装凭证，**重启进程后仍能读取原单并补报**；
 - Docker Compose 一键启动，交互演示在 **<http://localhost:8000/docs>**（Swagger UI）。
 
 ---
@@ -48,7 +49,7 @@ docker compose down -v          # 同时删除 SQLite 数据卷
 python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
-# 运行全部单元/接口测试（31 个）
+# 运行全部单元/接口测试（46 个）
 ./.venv/bin/python -m pytest -q
 
 # 启动服务（DB 默认 ./data/cutting.db，可用 DB_PATH 覆盖）
@@ -141,6 +142,33 @@ pR ≤ 实裁右刀 p,  qR ≤ 实裁右刀 q
 
 响应同时返回 `comparison`（两版最大缝、是否可行、谁更窄）和两版 `plan_summary`，决策理由写入订单 `note` 与父单时间线事件。
 
+### 3.7 安装核验：横移上限、锥包络与全深保证
+
+裁单规划只证明**规划的**两条直裁线在测点处合格；石料实裁后，安装班要的是另一条保证：**实裁边线**相对**最新测点**，在门深**每一处**（不只是测点）的留缝都落在允许带内。
+
+- 输入是左右地砖边沿门深方向的**横移上限** `k_L / k_R`（mm/mm）：每沿门深走 1mm，地砖边最多横移多少 mm。测点之间不假设边线是直线。
+- 对一侧测点 `(y_i, a_i)`，任何与全部实测及该上限相容的边线位置 `e(y)` 都满足
+
+```
+a_i - k·|y - y_i| ≤ e(y) ≤ a_i + k·|y - y_i|     （对每个测点 i）
+```
+
+  取交集得到边线位置的**锥包络**（测点处钳制为实测值，因为该处边线位置是确定的）：
+
+```
+edge_hi(y) = min_i (a_i + k·|y - y_i|)
+edge_lo(y) = max_i (a_i - k·|y - y_i|)
+```
+
+- 结合实裁直线 `x_cut(y)=p+(q-p)y/D` 即可包住安装时可能遇到的**每一条**相容边线：左缝 `x_cut-e(y)` 的取值区间为 `[x_cut-edge_hi, x_cut-edge_lo]`，右缝 `e(y)-x_cut` 同理。
+- 核验结果每侧分别给出：
+  - **实测超限点** `measured_violations`：测点处硬证据已超出 `[gap_min, gap_max]`；
+  - **可能超限的深度区间** `risk_intervals`：区间内存在至少一条相容边线会使缝超上限/低于下限，附峰值与峰值深度，边界用网格初判 + 二分细化（约 0.1mm 精度）；
+  - 全深合格标志 `passes_full_depth`（无实测超限且无风险区间）。
+- **暂缓安装的硬性前置条件**（`blockers`，附中文原因与相关深度段）：门深 `y=0` 或 `y=D` 端缺读数；相邻测点横移超过 `k·Δy`（测点互相矛盾，任何边线都无法同时满足）；测点左右边界顺序异常；实裁两刀交叉/退化、没有有效中件；没有实裁记录或没有测点。
+- `remeasure_advice.depth_segments_mm` 汇总需要补测/复核的门深段，告诉安装班**沿门深还得补测哪几段**；补测走原有改测接口照常入账并生成新测量版本。
+- 仅当**两侧全深都合格且无 blocker** 时 `POST .../installation/certificate` 才签发（否则 409 并把暂缓原因写入时间线）。凭证表 `installation_certificates` 每单唯一，存核验时测量版号、左右横移上限与完整核验快照；同依据重复签发幂等。**任何新测量版本**（独立改测或回报附带补测）都会把已签发凭证自动标成 `needs_recheck`，查询接口给出重核提示；重核通过后在同一凭证号上重签并刷新依据。
+
 ## 4. API 一览（完整交互见 `/docs`）
 
 | 方法 & 路径 | 作用 |
@@ -155,7 +183,10 @@ pR ≤ 实裁右刀 p,  qR ≤ 实裁右刀 q
 | `POST /api/orders/{id}/actual-report` | 报实裁边线（可带 `measurements` 改测）；同单重报返回首条 + `replayed=true` |
 | `GET /api/orders/{id}/actual-report` | 读取留存的实裁记录与余料几何 |
 | `POST /api/orders/{id}/derive-next` | 按最新测量 + 剩余石料出下一单 |
-| `GET /api/orders/{id}/events` | 裁单时间线（创建/改测/回报/重放/派生） |
+| `POST /api/orders/{id}/installation/verify` | 安装核验（不落凭证）：左右分别列实测超限点与可能超限的深度区间、暂缓原因与补测段 |
+| `POST /api/orders/{id}/installation/certificate` | 签发安装凭证（仅两侧全深合格，否则 409 暂缓）；记录核验时测量版号与横移上限 |
+| `GET /api/orders/{id}/installation/certificate` | 查凭证与签发依据；测量换版后显示待重核提示 |
+| `GET /api/orders/{id}/events` | 裁单时间线（创建/改测/回报/重放/派生/核验暂缓/签发/待重核/重签） |
 | `GET/POST /api/materials`、`GET /api/materials/{code}` | 毛料库存与登记 |
 
 ### 建单请求示例
@@ -200,8 +231,9 @@ curl -s -X POST http://localhost:8000/api/orders/$OID/derive-next \
 - `orders`：裁单主表（编号 `CD-YYYYMMDD-{id:04d}`、父子链 `parent_id/chain_root_id`、状态 `planned/infeasible/reported`、来源 `direct/derived_remnant/derived_new_slab`、`switched_material`、毛料尺寸、缝宽、`plan_json` 完整计划、`material_lot_id`）。
 - `measurement_versions` + `measurement_points`：测量按版本留存（`initial/remeasure/report`），订单 `latest_version` 指向最新。
 - `actual_reports`：**`order_id` 唯一**，保证同单只有一条实裁记录；存原始报文体、归一化刀线、余料几何、哈希、报工人、时间。
+- `installation_certificates`：**`order_id` 唯一**的安装凭证；存凭证号、状态（`issued/needs_recheck`）、签发依据的**测量版号**与左右**横移上限**、完整核验 JSON 快照、重核原因与时间；新测量版本入账时自动转 `needs_recheck`。
 - `material_lots`：毛料/旧料库存（规格、`available/consumed`、来源订单）；启动时播种 4 块常用同规格料，换料无匹配时自动登记一块同规格料并分配。
-- `order_events`：时间线事件（含重放、派生决策与两版对比）。
+- `order_events`：时间线事件（含重放、派生决策与两版对比、`installation_withheld` 核验暂缓、`certificate_issued/needs_recheck/reissued/issue_replay`）。
 
 连接按请求创建，WAL 模式、外键开启、`busy_timeout=30s`；写操作在服务层**返回前显式 commit**，保证客户端连续请求的可见性。
 
@@ -214,12 +246,14 @@ app/
   schemas.py         # Pydantic 契约 + 别名归一化
   simplex.py         # 纯 Python 两阶段单纯形 LP 求解器
   geometry.py        # 坐标/裁线/LP 建模/可行性诊断/实裁归一化/余料
-  repository.py      # 仓储（订单、测量版本、回报、物料、事件）
-  services.py        # 业务编排：建单、改测、幂等回报、派生策略
-  routers/           # orders.py / materials.py / system.py(health+首页+demo seed)
-tests/               # 31 个 pytest：求解器、几何、API 全流程、别名、重启持久化
+  installation.py    # 安装核验：横移上限锥包络、实测超限点、可能超限深度区间、blocker
+  repository.py      # 仓储（订单、测量版本、回报、物料、事件、安装凭证）
+  services.py        # 业务编排：建单、改测、幂等回报、派生策略、核验与凭证签发
+  routers/           # orders.py / installation.py / materials.py / system.py(health+首页+demo seed)
+tests/               # 46 个 pytest：求解器、几何、API 全流程、别名、重启持久化、安装核验与凭证
 scripts/
   demo_flow.py       # 零依赖端到端演示（3 个场景、35 项断言）
+  installation_demo.py  # 安装核验端到端演示（中段风险→补测→签发→换版待重核→重签，29 项断言）
   run_selftest.sh    # pytest + 起 uvicorn + demo 的一键自测
   crosscheck_simplex.py  # （开发用）与 scipy HiGHS 对照
 Dockerfile / docker-compose.yml / .dockerignore / requirements*.txt / pytest.ini
@@ -231,3 +265,36 @@ REPORT.md            # 实现说明、实测记录、待补项
 1. **场景 A（常规 + 修旧料）**：5 个不齐测点 → 可行斜裁单；回报实裁并附带 0.5mm 级改测；重复回报幂等；`remnant_first` 判定旧料中件仍可行（最大缝 7.33mm）→ 子单 `switched_material=false`。
 2. **场景 B（为更窄缝换料）**：光滑边数据；车间用偏保守的粗糙直线实裁把旧中件向内限制；`narrowest` 对比旧料最大缝 6.0mm vs 新毛料 3.0mm → 自动换同规格新毛料并分配库存；同单再用 `remnant` 强制旧料对照。
 3. **场景 C（旧料不可行自动换料）**：改测后开口加宽约 20mm，而实裁中件只有 `x∈[312,708]`；旧料松弛诊断最优最大缝 22mm > 允许 8mm → `remnant_first` 自动改出新毛料方案（7.33mm）并在决策原因中引用旧料量化结论。
+
+## 8. 安装核验与凭证（`scripts/installation_demo.py`）
+
+前置：裁单已回报实裁（`POST .../actual-report`）。先核验（只算不签）：
+
+```bash
+OID=1
+curl -s -X POST http://localhost:8000/api/orders/$OID/installation/verify \
+  -H 'Content-Type: application/json' -d '{
+    "left_limit_mm_per_mm": 0.03,
+    "right_limit_mm_per_mm": 0.03
+  }' | python3 -m json.tool
+```
+
+响应含每侧 `measured_stations`（实测留缝与是否超限）、`measured_violations`、`risk_intervals`（可能超限的门深区间、峰值缝与峰值深度）、`blockers`（缺端读数/测点矛盾/无有效中件等硬性原因）和 `remeasure_advice.depth_segments_mm`（补测段）。`installable=true` 后签发：
+
+```bash
+curl -s -X POST http://localhost:8000/api/orders/$OID/installation/certificate \
+  -H 'Content-Type: application/json' -d '{
+    "left_limit_mm_per_mm": 0.03,
+    "right_limit_mm_per_mm": 0.03,
+    "reporter": "安装班李师傅"
+  }'
+# 不满足全深合格时返回 409，detail 列出全部暂缓原因与补测段，不产生凭证
+
+curl -s http://localhost:8000/api/orders/$OID/installation/certificate | python3 -m json.tool
+```
+
+凭证号形如 `IC-YYYYMMDD-{id:04d}`，每单唯一；`verification` 字段是签发那一刻的完整核验快照（实裁边线、测量版号、横移上限、两侧结论）。之后任何改测（`POST .../measurements`，或重报实裁时附带的补测）都会把凭证置为 `needs_recheck`，GET 返回 `recheck_hint`；重核通过后重签，沿用同一凭证号并把依据刷新到最新版。端到端脚本（29 项断言）：
+
+```bash
+API_BASE=http://127.0.0.1:8000 python3 scripts/installation_demo.py
+```

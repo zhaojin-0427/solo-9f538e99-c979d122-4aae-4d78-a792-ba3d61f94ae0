@@ -75,6 +75,22 @@ CREATE TABLE IF NOT EXISTS actual_reports (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS installation_certificates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'issued',     -- issued | needs_recheck
+    measurement_version INTEGER NOT NULL,       -- 签发依据的测量版号
+    left_limit_mm_per_mm REAL NOT NULL,         -- 签发时左侧每毫米横移上限
+    right_limit_mm_per_mm REAL NOT NULL,        -- 签发时右侧每毫米横移上限
+    verification_json TEXT NOT NULL,            -- 签发时完整核验依据（快照）
+    reporter TEXT,
+    note TEXT,
+    issued_at TEXT NOT NULL,
+    recheck_reason TEXT,
+    recheck_marked_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS order_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
@@ -87,6 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_parent ON orders(parent_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_points_order ON measurement_points(order_id);
 CREATE INDEX IF NOT EXISTS idx_events_order ON order_events(order_id);
+CREATE INDEX IF NOT EXISTS idx_cert_order ON installation_certificates(order_id);
 """
 
 # A few same-spec stock slabs so the "switch to another same-spec blank"

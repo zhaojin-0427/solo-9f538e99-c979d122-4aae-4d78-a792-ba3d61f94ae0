@@ -7,8 +7,8 @@ import json
 import sqlite3
 from typing import Any
 
-from . import geometry, repository
-from .schemas import ActualReportIn, DeriveNextIn, OrderCreate, RemeasureIn
+from . import geometry, installation, repository
+from .schemas import ActualReportIn, DeriveNextIn, InstallationVerifyIn, OrderCreate, RemeasureIn
 
 
 class ConflictError(Exception):
@@ -101,11 +101,29 @@ def submit_actual_report(
     existing = repository.get_actual_report_row(conn, order_id)
     if existing is not None:
         # 同单重报只记一次：原样返回首条实裁记录，并记一条重放事件。
+        # 但补测照常入账——若重报携带了新测点，仍生成新的测量版本（实裁记录保持唯一）。
         submitted = payload.model_dump(mode="json")
         h = _hash_payload(submitted)
         repository.log_replay(conn, order_id, h)
+        new_version = None
+        if payload.measurements:
+            points = points_from_payload(payload.measurements)
+            new_version = repository.add_measurement_version(
+                conn,
+                order_id,
+                points,
+                source="report",
+                note=payload.note or "重报实裁时附带的补测（实裁记录沿用首条）",
+            )
         conn.commit()
-        return {"replayed": True, "report": existing, "order_code": order["code"]}
+        order_after = repository.get_order(conn, order_id)
+        return {
+            "replayed": True,
+            "report": existing,
+            "order_code": order["code"],
+            "new_measurement_version": new_version,
+            "latest_points": order_after["measurements"]["points"],
+        }
 
     raw_payload = payload.model_dump(mode="json")
     normalized = geometry.normalize_actual_cuts(
@@ -322,6 +340,147 @@ def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
         "reasons": plan["reasons"],
         "cuts": plan.get("cuts"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Installation verification & certificates
+# ---------------------------------------------------------------------------
+
+
+def _build_verification(
+    conn: sqlite3.Connection, order_id: int, payload: InstallationVerifyIn
+) -> dict[str, Any]:
+    order = repository.get_order(conn, order_id)
+    if order is None:
+        raise NotFoundError(f"裁单 #{order_id} 不存在。")
+
+    report = repository.get_actual_report_row(conn, order_id)
+    old_piece = report["actual_lines"]["old_piece"] if report is not None else None
+    points = order["measurements"]["points"]
+    version = int(order["latest_version"])
+
+    verification = installation.verify_installation(
+        order=order,
+        points=points,
+        measurement_version=version,
+        old_piece=old_piece,
+        left_limit=float(payload.left_limit_mm_per_mm),
+        right_limit=float(payload.right_limit_mm_per_mm),
+    )
+    # Surface the current certificate state so a version change is obvious.
+    cert = repository.get_certificate_row(conn, order_id)
+    if cert is not None:
+        verification["certificate_state"] = {
+            "code": cert["code"],
+            "status": cert["status"],
+            "measurement_version": cert["measurement_version"],
+            "recheck_reason": cert["recheck_reason"],
+        }
+        if cert["status"] == "needs_recheck":
+            verification["measurement_changed_hint"] = (
+                f"测量已换版（本单最新第 {version} 版），原凭证 {cert['code']} "
+                "已标记为待重核；请重新核验通过后再签发。"
+            )
+    return verification
+
+
+def verify_installation(
+    conn: sqlite3.Connection, order_id: int, payload: InstallationVerifyIn
+) -> dict[str, Any]:
+    """Dry-run verification: no certificate is written, nothing is withheld silently."""
+    return _build_verification(conn, order_id, payload)
+
+
+def issue_installation_certificate(
+    conn: sqlite3.Connection, order_id: int, payload: InstallationVerifyIn
+) -> dict[str, Any]:
+    """Issue (or re-issue after recheck) the installation certificate."""
+    order = repository.get_order(conn, order_id)
+    if order is None:
+        raise NotFoundError(f"裁单 #{order_id} 不存在。")
+
+    verification = _build_verification(conn, order_id, payload)
+    if not verification["installable"]:
+        repository.log_certificate_attempt(conn, order_id, verification)
+        conn.commit()
+        reasons = [b["message"] for b in verification["blockers"]]
+        for side in ("left", "right"):
+            side_result = verification["sides"].get(side)
+            if side_result is None:
+                continue
+            for row in side_result["measured_violations"]:
+                reasons.append(
+                    f"{'左侧' if side == 'left' else '右侧'}测点 y={row['y_mm']}mm 实测留缝 "
+                    f"{row['gap_mm']}mm 超出允许范围（{verification['seam_requirement_mm']['min']}~"
+                    f"{verification['seam_requirement_mm']['max']}mm）。"
+                )
+            for interval in side_result["risk_intervals"]:
+                reasons.append(interval["message"])
+        raise ConflictError(
+            "暂缓安装：核验未通过，两侧全深无法保证留缝合格。"
+            + "；".join(reasons)
+            + " 请按 remeasure_advice 的深度段补测后重新核验（补测照常入账）。"
+        )
+
+    existing = repository.get_certificate_row(conn, order_id)
+    replayed = False
+    if (
+        existing is not None
+        and existing["status"] == "issued"
+        and int(existing["measurement_version"]) == int(verification["measurement_version"])
+        and abs(float(existing["left_limit_mm_per_mm"])
+                - float(payload.left_limit_mm_per_mm)) < 1e-9
+        and abs(float(existing["right_limit_mm_per_mm"])
+                - float(payload.right_limit_mm_per_mm)) < 1e-9
+    ):
+        # Idempotent re-submission with identical evidence: keep the first issue.
+        repository.add_event(
+            conn, order_id, "certificate_issue_replay",
+            {"certificate_code": existing["code"], "measurement_version": existing["measurement_version"]},
+        )
+        conn.commit()
+        replayed = True
+        cert = existing
+    else:
+        cert, re_issued = repository.upsert_certificate(
+            conn,
+            order_id,
+            measurement_version=verification["measurement_version"],
+            left_limit=payload.left_limit_mm_per_mm,
+            right_limit=payload.right_limit_mm_per_mm,
+            verification=verification,
+            reporter=payload.reporter,
+            note=payload.note,
+        )
+        conn.commit()
+        replayed = False
+
+    return {
+        "replayed": replayed,
+        "re_issued": not replayed and existing is not None,
+        "certificate": cert,
+        "verification": verification,
+    }
+
+
+def get_certificate(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
+    order = repository.get_order(conn, order_id)
+    if order is None:
+        raise NotFoundError(f"裁单 #{order_id} 不存在。")
+    cert = repository.get_certificate_row(conn, order_id)
+    if cert is None:
+        raise NotFoundError(
+            f"裁单 {order['code']} 尚未签发安装凭证；先调用安装核验接口，通过后再签发。"
+        )
+    latest_version = int(order["latest_version"])
+    response: dict[str, Any] = {"certificate": cert}
+    if cert["status"] == "needs_recheck" or int(cert["measurement_version"]) != latest_version:
+        response["recheck_hint"] = (
+            f"凭证 {cert['code']} 签发依据为第 {cert['measurement_version']} 版测量，"
+            f"当前最新为第 {latest_version} 版；凭证已标记为待重核（状态 {cert['status']}），"
+            "请按最新测量与横移上限重新核验并签发后再安装。"
+        )
+    return response
 
 
 def _hash_payload(payload: dict[str, Any]) -> str:

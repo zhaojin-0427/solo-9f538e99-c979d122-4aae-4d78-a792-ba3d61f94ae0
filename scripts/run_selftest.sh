@@ -52,4 +52,7 @@ curl -s -o /dev/null -w "GET / -> HTTP %{http_code}\n" "$API_BASE/"
 echo "==================== 3) end-to-end demo ===================="
 API_BASE="$API_BASE" "$PY" scripts/demo_flow.py
 
+echo "==================== 4) installation verification demo ===================="
+API_BASE="$API_BASE" "$PY" scripts/installation_demo.py
+
 echo "==================== SELFTEST OK ===================="

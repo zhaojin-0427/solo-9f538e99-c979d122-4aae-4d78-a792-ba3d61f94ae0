@@ -100,21 +100,35 @@ def test_remeasure_creates_version_and_report_is_idempotent(client: TestClient):
     assert first["report"]["actual_lines"]["old_piece"]["left"]["p"] == 305.0
     assert first["report"]["remnant"]["center_cut_piece"]["area_mm2"] > 0
 
-    # Re-reporting the same order (even with a different body) records once.
+    # Re-reporting the same order keeps the single actual report (idempotent),
+    # but supplementary measurements are still booked as a new measurement
+    # version — re-measurements must always enter the ledger.
     body["note"] = "duplicate retry"
     r2 = client.post(f"/api/orders/{oid}/actual-report", json=body)
     assert r2.status_code == 200
     replay = r2.json()
     assert replay["replayed"] is True
     assert replay["report"]["id"] == report_id
+    assert replay["new_measurement_version"] == 4
 
-    # Exactly one report row in SQLite.
+    # A replay without measurements must not create another version.
+    body_no_pts = {k: v for k, v in body.items() if k != "measurements"}
+    r3 = client.post(f"/api/orders/{oid}/actual-report", json=body_no_pts)
+    assert r3.status_code == 200
+    assert r3.json()["replayed"] is True
+    assert r3.json()["new_measurement_version"] is None
+
+    # Exactly one report row in SQLite, while measurement versions accumulate.
     conn = dbmod.connect()
     try:
         count = conn.execute(
             "SELECT COUNT(*) c FROM actual_reports WHERE order_id=?", (oid,)
         ).fetchone()["c"]
         assert count == 1
+        version_count = conn.execute(
+            "SELECT COUNT(*) c FROM measurement_versions WHERE order_id=?", (oid,)
+        ).fetchone()["c"]
+        assert version_count == 4
         events = conn.execute(
             "SELECT event_type FROM order_events WHERE order_id=? ORDER BY id", (oid,)
         ).fetchall()
@@ -126,7 +140,7 @@ def test_remeasure_creates_version_and_report_is_idempotent(client: TestClient):
 
     detail = client.get(f"/api/orders/{oid}").json()
     assert detail["status"] == "reported"
-    assert detail["measurements"]["latest_version"] == 3
+    assert detail["measurements"]["latest_version"] == 4
     assert detail["actual_report"]["id"] == report_id
     got = client.get(f"/api/orders/{oid}/actual-report")
     assert got.status_code == 200

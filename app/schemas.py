@@ -278,6 +278,45 @@ class MaterialCreate(BaseModel):
     kind: Literal["raw", "cut_piece"] = "raw"
 
 
+class InstallationVerifyIn(BaseModel):
+    """安装核验/签发输入：左右地砖边沿门深每毫米最多横移多少（mm/mm）。"""
+
+    left_limit_mm_per_mm: float = Field(
+        gt=0,
+        le=100.0,
+        description="左侧地砖边沿门深方向每 1mm 最多允许横移多少 mm（横移上限 k，mm/mm）。",
+        examples=[0.05],
+    )
+    right_limit_mm_per_mm: float = Field(
+        gt=0,
+        le=100.0,
+        description="右侧地砖边沿门深方向每 1mm 最多允许横移多少 mm（横移上限 k，mm/mm）。",
+        examples=[0.05],
+    )
+    reporter: str | None = Field(default=None, description="签发安装凭证时记录的核验/安装负责人。")
+    note: str | None = Field(default=None, description="备注。")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        out["left_limit_mm_per_mm"] = _pick(
+            data,
+            "left_limit_mm_per_mm",
+            ("left_limit", "left_shift_limit", "left_max_shift_mm_per_mm",
+             "left_lateral_shift_limit", "limit_left_mm_per_mm"),
+        )
+        out["right_limit_mm_per_mm"] = _pick(
+            data,
+            "right_limit_mm_per_mm",
+            ("right_limit", "right_shift_limit", "right_max_shift_mm_per_mm",
+             "right_lateral_shift_limit", "limit_right_mm_per_mm"),
+        )
+        return out
+
+
 class DemoSeedIn(BaseModel):
     """Optional overrides for the one-click demo order."""
 

@@ -93,6 +93,9 @@ def add_measurement_version(
     )
     add_event(conn, order_id, "measurement_version", {"version": version, "source": source,
                                                        "point_count": len(points), "note": note})
+    # A new measurement version invalidates any certificate already issued
+    # against an older version: it must be re-verified before installation.
+    mark_certificate_needs_recheck(conn, order_id, new_version=version, source=source)
     return version
 
 
@@ -373,3 +376,168 @@ def allocate_matching_lot(
         lot = dict(row)
     conn.execute("UPDATE material_lots SET status = 'consumed' WHERE id = ?", (lot["id"],))
     return lot
+
+
+# ---------------------------------------------------------------------------
+# Installation certificates
+# ---------------------------------------------------------------------------
+
+
+def get_certificate_row(conn: sqlite3.Connection, order_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM installation_certificates WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["verification"] = json.loads(d.pop("verification_json"))
+    return d
+
+
+def mark_certificate_needs_recheck(
+    conn: sqlite3.Connection,
+    order_id: int,
+    *,
+    new_version: int,
+    source: str,
+) -> None:
+    """Flag the order's certificate (if any) as stale after a re-measurement."""
+    cert = get_certificate_row(conn, order_id)
+    if cert is None or cert["status"] == "needs_recheck":
+        return
+    ts = now_iso()
+    reason = (
+        f"测量已换版：签发依据为第 {cert['measurement_version']} 版，"
+        f"最新为第 {new_version} 版（来源 {source}）；原凭证待重核，重核通过前暂缓安装。"
+    )
+    conn.execute(
+        "UPDATE installation_certificates SET status = 'needs_recheck',"
+        " recheck_reason = ?, recheck_marked_at = ? WHERE id = ?",
+        (reason, ts, cert["id"]),
+    )
+    add_event(
+        conn,
+        order_id,
+        "certificate_needs_recheck",
+        {
+            "certificate_id": cert["id"],
+            "certificate_code": cert["code"],
+            "issued_against_version": cert["measurement_version"],
+            "latest_version": new_version,
+            "source": source,
+            "reason": reason,
+        },
+    )
+
+
+def _certificate_code(conn: sqlite3.Connection, certificate_id: int) -> str:
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return f"IC-{day}-{certificate_id:04d}"
+
+
+def upsert_certificate(
+    conn: sqlite3.Connection,
+    order_id: int,
+    *,
+    measurement_version: int,
+    left_limit: float,
+    right_limit: float,
+    verification: dict[str, Any],
+    reporter: str | None,
+    note: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """Insert the certificate, or refresh the row when re-issuing after recheck.
+
+    Returns ``(certificate, re_issued)``.
+    """
+    ts = now_iso()
+    existing = get_certificate_row(conn, order_id)
+    payload = json.dumps(verification, ensure_ascii=False)
+    if existing is None:
+        cur = conn.execute(
+            "INSERT INTO installation_certificates(order_id, code, status, measurement_version,"
+            " left_limit_mm_per_mm, right_limit_mm_per_mm, verification_json, reporter, note,"
+            " issued_at, recheck_reason, recheck_marked_at)"
+            " VALUES (?, 'PENDING-CERT', 'issued', ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+            (
+                order_id,
+                int(measurement_version),
+                float(left_limit),
+                float(right_limit),
+                payload,
+                reporter,
+                note,
+                ts,
+            ),
+        )
+        cert_id = int(cur.lastrowid)
+        code = _certificate_code(conn, cert_id)
+        conn.execute(
+            "UPDATE installation_certificates SET code = ? WHERE id = ?", (code, cert_id)
+        )
+        add_event(
+            conn,
+            order_id,
+            "certificate_issued",
+            {
+                "certificate_id": cert_id,
+                "certificate_code": code,
+                "measurement_version": int(measurement_version),
+                "left_limit_mm_per_mm": float(left_limit),
+                "right_limit_mm_per_mm": float(right_limit),
+                "reporter": reporter,
+            },
+        )
+        return get_certificate_row(conn, order_id), False  # type: ignore[return-value]
+
+    # Re-issue after re-measurement: keep the same identity, refresh evidence.
+    conn.execute(
+        "UPDATE installation_certificates SET status = 'issued', measurement_version = ?,"
+        " left_limit_mm_per_mm = ?, right_limit_mm_per_mm = ?, verification_json = ?,"
+        " reporter = ?, note = ?, issued_at = ?, recheck_reason = NULL, recheck_marked_at = NULL"
+        " WHERE id = ?",
+        (
+            int(measurement_version),
+            float(left_limit),
+            float(right_limit),
+            payload,
+            reporter,
+            note,
+            ts,
+            existing["id"],
+        ),
+    )
+    add_event(
+        conn,
+        order_id,
+        "certificate_reissued",
+        {
+            "certificate_id": existing["id"],
+            "certificate_code": existing["code"],
+            "previous_version": existing["measurement_version"],
+            "measurement_version": int(measurement_version),
+            "left_limit_mm_per_mm": float(left_limit),
+            "right_limit_mm_per_mm": float(right_limit),
+        },
+    )
+    return get_certificate_row(conn, order_id), True
+
+
+def log_certificate_attempt(
+    conn: sqlite3.Connection, order_id: int, verification: dict[str, Any]
+) -> None:
+    """Record a withheld verification attempt so the timeline keeps the reason."""
+    add_event(
+        conn,
+        order_id,
+        "installation_withheld",
+        {
+            "measurement_version": verification["measurement_version"],
+            "left_limit_mm_per_mm": verification["lateral_shift_limit_mm_per_mm"]["left"],
+            "right_limit_mm_per_mm": verification["lateral_shift_limit_mm_per_mm"]["right"],
+            "blocker_codes": [b["code"] for b in verification["blockers"]],
+            "left_passes": verification["sides"].get("left", {}).get("passes_full_depth"),
+            "right_passes": verification["sides"].get("right", {}).get("passes_full_depth"),
+            "remeasure_segments_mm": verification["remeasure_advice"]["depth_segments_mm"],
+        },
+    )
